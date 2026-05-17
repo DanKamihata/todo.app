@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { createContext, useContext, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -17,6 +17,321 @@ import {
 import { useAppStore } from './store';
 import { isToggleOn, isVisible } from './logic';
 import type { DailySnapshot, Task, TaskSnapshot } from './types';
+
+// ===== BacklogRow を App の外に置くためのコンテキスト =====
+// 注意: App 内に function component を定義すると、毎レンダリングで
+// 新しい関数参照になり React が unmount/mount を繰り返す。input が
+// 再マウントされるたびに IME (日本語入力)の composition が壊れて
+// 「あ」が二重入力になっていた。BacklogRow を hoist して安定化させる。
+interface BacklogCtx {
+  visibleTasks: Task[];
+  expanded: Set<string>;
+  toggleExpand: (id: string) => void;
+  editingId: string | null;
+  setEditingId: (id: string | null) => void;
+  editingValue: string;
+  setEditingValue: (v: string) => void;
+  addingChildTo: string | null;
+  setAddingChildTo: (id: string | null) => void;
+  childTitle: string;
+  setChildTitle: (v: string) => void;
+  openMenuId: string | null;
+  setOpenMenuId: (id: string | null) => void;
+  handleDelete: (id: string) => void;
+}
+
+const BacklogContext = createContext<BacklogCtx | null>(null);
+
+function BacklogRow({ task }: { task: Task }) {
+  const ctx = useContext(BacklogContext);
+  if (!ctx) throw new Error('BacklogRow must be used inside BacklogContext');
+  const {
+    visibleTasks,
+    expanded,
+    toggleExpand,
+    editingId,
+    setEditingId,
+    editingValue,
+    setEditingValue,
+    addingChildTo,
+    setAddingChildTo,
+    childTitle,
+    setChildTitle,
+    openMenuId,
+    setOpenMenuId,
+    handleDelete,
+  } = ctx;
+
+  const updateTask = useAppStore((s) => s.updateTask);
+  const moveTask = useAppStore((s) => s.moveTask);
+  const toggleToday = useAppStore((s) => s.toggleToday);
+  const toggleRecurring = useAppStore((s) => s.toggleRecurring);
+  const addTask = useAppStore((s) => s.addTask);
+
+  // IME composition 中の Enter で誤確定しないようガード
+  const composingRef = useRef(false);
+
+  const isParent = task.parentId === null;
+  const children = visibleTasks
+    .filter((t) => t.parentId === task.id)
+    .sort((a, b) => a.order - b.order);
+  const hasChildren = children.length > 0;
+  const isExpanded = expanded.has(task.id);
+  const toggleOn = isToggleOn(task);
+  const isEditing = editingId === task.id;
+
+  const siblings = visibleTasks
+    .filter((t) => t.parentId === task.parentId)
+    .sort((a, b) => a.order - b.order);
+  const idx = siblings.findIndex((s) => s.id === task.id);
+  const canMoveUp = idx > 0;
+  const canMoveDown = idx < siblings.length - 1;
+
+  const startEdit = () => {
+    setEditingId(task.id);
+    setEditingValue(task.title);
+  };
+
+  return (
+    <div className="bl-row-wrap">
+      <div className={`bl-row ${isParent ? 'parent' : 'child'} ${toggleOn ? 'on' : ''}`}>
+        <div className="bl-left">
+          {hasChildren ? (
+            <button className="expand-btn" onClick={() => toggleExpand(task.id)}>
+              {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            </button>
+          ) : (
+            <span className="expand-spacer" />
+          )}
+
+          <button
+            className={`toggle-star ${toggleOn ? 'on' : 'off'}`}
+            onClick={() => toggleToday(task.id)}
+            title={toggleOn ? '今日のtodoから外す' : '今日のtodoに入れる'}
+            aria-label={toggleOn ? '今日のtodoから外す' : '今日のtodoに入れる'}
+          >
+            <Star size={14} fill={toggleOn ? 'currentColor' : 'none'} strokeWidth={1.5} />
+          </button>
+
+          {isEditing ? (
+            <input
+              className="title-edit"
+              value={editingValue}
+              onChange={(e) => setEditingValue(e.target.value)}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                composingRef.current = false;
+              }}
+              onBlur={() => {
+                if (editingValue.trim()) updateTask(task.id, { title: editingValue.trim() });
+                setEditingId(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !composingRef.current) {
+                  if (editingValue.trim())
+                    updateTask(task.id, { title: editingValue.trim() });
+                  setEditingId(null);
+                }
+                if (e.key === 'Escape') setEditingId(null);
+              }}
+              autoFocus
+            />
+          ) : (
+            <span
+              className="bl-title"
+              onDoubleClick={startEdit}
+              onTouchEnd={(e) => {
+                if (window.matchMedia('(hover: none)').matches) {
+                  e.preventDefault();
+                  startEdit();
+                }
+              }}
+            >
+              {task.title}
+              {!task.isRecurring && <span className="single-badge">単発</span>}
+            </span>
+          )}
+        </div>
+
+        <div className="bl-actions">
+          <button
+            className="icon-btn"
+            onClick={() => moveTask(task.id, -1)}
+            disabled={!canMoveUp}
+            title="上へ"
+            aria-label="上へ"
+          >
+            <ArrowUp size={12} />
+          </button>
+          <button
+            className="icon-btn"
+            onClick={() => moveTask(task.id, 1)}
+            disabled={!canMoveDown}
+            title="下へ"
+            aria-label="下へ"
+          >
+            <ArrowDown size={12} />
+          </button>
+          <div className="menu-wrap">
+            <button
+              className="icon-btn"
+              onClick={() => setOpenMenuId(openMenuId === task.id ? null : task.id)}
+              aria-label="メニュー"
+            >
+              <MoreHorizontal size={14} />
+            </button>
+            {openMenuId === task.id && (
+              <div className="menu" onMouseLeave={() => setOpenMenuId(null)}>
+                {isParent && (
+                  <button
+                    onClick={() => {
+                      setAddingChildTo(task.id);
+                      setOpenMenuId(null);
+                      if (!expanded.has(task.id)) toggleExpand(task.id);
+                    }}
+                  >
+                    <Plus size={12} /> 子タスクを追加
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    startEdit();
+                    setOpenMenuId(null);
+                  }}
+                >
+                  <Edit3 size={12} /> 編集
+                </button>
+                <button
+                  onClick={() => {
+                    toggleRecurring(task.id);
+                    setOpenMenuId(null);
+                  }}
+                >
+                  <RotateCw size={12} /> 繰り返し: {task.isRecurring ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  onClick={() => {
+                    handleDelete(task.id);
+                    setOpenMenuId(null);
+                  }}
+                  className="danger"
+                >
+                  <Trash2 size={12} /> 削除
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {isParent && isExpanded && (
+        <div className="children">
+          {children.map((c) => (
+            <BacklogRow key={c.id} task={c} />
+          ))}
+          {addingChildTo === task.id ? (
+            <AddChildInput
+              value={childTitle}
+              onChange={setChildTitle}
+              onSubmit={(v) => {
+                addTask(v, task.id);
+                setChildTitle('');
+              }}
+              onCancel={() => {
+                setAddingChildTo(null);
+                setChildTitle('');
+              }}
+            />
+          ) : (
+            <button
+              className="add-child-placeholder"
+              onClick={() => setAddingChildTo(task.id)}
+            >
+              <Plus size={12} />
+              <span>子タスクを追加</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// 子タスク追加用の入力。IME composition 中の Enter を無視する。
+function AddChildInput({
+  value,
+  onChange,
+  onSubmit,
+  onCancel,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  onSubmit: (v: string) => void;
+  onCancel: () => void;
+}) {
+  const composingRef = useRef(false);
+  return (
+    <div className="add-child-row active">
+      <input
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="子タスク名を入力"
+        autoFocus
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={() => {
+          composingRef.current = false;
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !composingRef.current && value.trim()) {
+            onSubmit(value);
+          }
+          if (e.key === 'Escape') onCancel();
+        }}
+        onBlur={() => {
+          if (value.trim()) onSubmit(value);
+          onCancel();
+        }}
+      />
+    </div>
+  );
+}
+
+function NewTaskInput({
+  value,
+  onChange,
+  onSubmit,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  onSubmit: (v: string) => void;
+}) {
+  const composingRef = useRef(false);
+  return (
+    <div className="add-task-row">
+      <Plus size={14} />
+      <input
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="新しいタスクを追加"
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={() => {
+          composingRef.current = false;
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !composingRef.current && value.trim()) {
+            onSubmit(value);
+          }
+        }}
+      />
+    </div>
+  );
+}
 
 export default function App() {
   const tasks = useAppStore((s) => s.tasks);
@@ -333,199 +648,6 @@ export default function App() {
     );
   };
 
-  // ====== Backlog Row ======
-  const BacklogRow = ({ task }: { task: Task }) => {
-    const isParent = task.parentId === null;
-    const children = getAllChildren(task.id);
-    const hasChildren = children.length > 0;
-    const isExpanded = expandedBacklog.has(task.id);
-    const toggleOn = isToggleOn(task);
-    const isEditing = editingId === task.id;
-
-    const siblings = visibleTasks
-      .filter((t) => t.parentId === task.parentId)
-      .sort((a, b) => a.order - b.order);
-    const idx = siblings.findIndex((s) => s.id === task.id);
-    const canMoveUp = idx > 0;
-    const canMoveDown = idx < siblings.length - 1;
-
-    const startEdit = () => {
-      setEditingId(task.id);
-      setEditingValue(task.title);
-    };
-
-    return (
-      <div className="bl-row-wrap">
-        <div className={`bl-row ${isParent ? 'parent' : 'child'} ${toggleOn ? 'on' : ''}`}>
-          <div className="bl-left">
-            {hasChildren ? (
-              <button className="expand-btn" onClick={() => toggleExpand(task.id, 'backlog')}>
-                {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              </button>
-            ) : (
-              <span className="expand-spacer" />
-            )}
-
-            <button
-              className={`toggle-star ${toggleOn ? 'on' : 'off'}`}
-              onClick={() => toggleToday(task.id)}
-              title={toggleOn ? '今日のtodoから外す' : '今日のtodoに入れる'}
-              aria-label={toggleOn ? '今日のtodoから外す' : '今日のtodoに入れる'}
-            >
-              <Star size={14} fill={toggleOn ? 'currentColor' : 'none'} strokeWidth={1.5} />
-            </button>
-
-            {isEditing ? (
-              <input
-                className="title-edit"
-                value={editingValue}
-                onChange={(e) => setEditingValue(e.target.value)}
-                onBlur={() => {
-                  if (editingValue.trim()) updateTask(task.id, { title: editingValue.trim() });
-                  setEditingId(null);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    if (editingValue.trim())
-                      updateTask(task.id, { title: editingValue.trim() });
-                    setEditingId(null);
-                  }
-                  if (e.key === 'Escape') setEditingId(null);
-                }}
-                autoFocus
-              />
-            ) : (
-              <span
-                className="bl-title"
-                onDoubleClick={startEdit}
-                onTouchEnd={(e) => {
-                  // モバイル: タップで編集モード
-                  if (window.matchMedia('(hover: none)').matches) {
-                    e.preventDefault();
-                    startEdit();
-                  }
-                }}
-              >
-                {task.title}
-                {!task.isRecurring && <span className="single-badge">単発</span>}
-              </span>
-            )}
-          </div>
-
-          <div className="bl-actions">
-            <button
-              className="icon-btn"
-              onClick={() => moveTask(task.id, -1)}
-              disabled={!canMoveUp}
-              title="上へ"
-              aria-label="上へ"
-            >
-              <ArrowUp size={12} />
-            </button>
-            <button
-              className="icon-btn"
-              onClick={() => moveTask(task.id, 1)}
-              disabled={!canMoveDown}
-              title="下へ"
-              aria-label="下へ"
-            >
-              <ArrowDown size={12} />
-            </button>
-            <div className="menu-wrap">
-              <button
-                className="icon-btn"
-                onClick={() => setOpenMenuId(openMenuId === task.id ? null : task.id)}
-                aria-label="メニュー"
-              >
-                <MoreHorizontal size={14} />
-              </button>
-              {openMenuId === task.id && (
-                <div className="menu" onMouseLeave={() => setOpenMenuId(null)}>
-                  {isParent && (
-                    <button
-                      onClick={() => {
-                        setAddingChildTo(task.id);
-                        setOpenMenuId(null);
-                        setExpandedBacklog((prev) => new Set(prev).add(task.id));
-                      }}
-                    >
-                      <Plus size={12} /> 子タスクを追加
-                    </button>
-                  )}
-                  <button
-                    onClick={() => {
-                      startEdit();
-                      setOpenMenuId(null);
-                    }}
-                  >
-                    <Edit3 size={12} /> 編集
-                  </button>
-                  <button
-                    onClick={() => {
-                      toggleRecurring(task.id);
-                      setOpenMenuId(null);
-                    }}
-                  >
-                    <RotateCw size={12} /> 繰り返し: {task.isRecurring ? 'ON' : 'OFF'}
-                  </button>
-                  <button
-                    onClick={() => {
-                      handleDelete(task.id);
-                      setOpenMenuId(null);
-                    }}
-                    className="danger"
-                  >
-                    <Trash2 size={12} /> 削除
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {isParent && isExpanded && (
-          <div className="children">
-            {children.map((c) => (
-              <BacklogRow key={c.id} task={c} />
-            ))}
-            {addingChildTo === task.id ? (
-              <div className="add-child-row active">
-                <input
-                  value={childTitle}
-                  onChange={(e) => setChildTitle(e.target.value)}
-                  placeholder="子タスク名を入力"
-                  autoFocus
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && childTitle.trim()) {
-                      addTask(childTitle, task.id);
-                      setChildTitle('');
-                    }
-                    if (e.key === 'Escape') {
-                      setAddingChildTo(null);
-                      setChildTitle('');
-                    }
-                  }}
-                  onBlur={() => {
-                    if (childTitle.trim()) addTask(childTitle, task.id);
-                    setAddingChildTo(null);
-                    setChildTitle('');
-                  }}
-                />
-              </div>
-            ) : (
-              <button
-                className="add-child-placeholder"
-                onClick={() => setAddingChildTo(task.id)}
-              >
-                <Plus size={12} />
-                <span>子タスクを追加</span>
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  };
 
   // ====== End-of-day modal ======
   const EndOfDayModal = () => (
@@ -718,7 +840,24 @@ export default function App() {
       </main>
 
       {showBacklog && (
-        <>
+        <BacklogContext.Provider
+          value={{
+            visibleTasks,
+            expanded: expandedBacklog,
+            toggleExpand: (id: string) => toggleExpand(id, 'backlog'),
+            editingId,
+            setEditingId,
+            editingValue,
+            setEditingValue,
+            addingChildTo,
+            setAddingChildTo,
+            childTitle,
+            setChildTitle,
+            openMenuId,
+            setOpenMenuId,
+            handleDelete,
+          }}
+        >
           <div className="panel-backdrop" onClick={() => setShowBacklog(false)} />
           <aside className="backlog-panel right-panel">
             <div className="panel-header">
@@ -737,23 +876,17 @@ export default function App() {
               {backlogRoots.map((t) => (
                 <BacklogRow key={t.id} task={t} />
               ))}
-              <div className="add-task-row">
-                <Plus size={14} />
-                <input
-                  value={newTaskTitle}
-                  onChange={(e) => setNewTaskTitle(e.target.value)}
-                  placeholder="新しいタスクを追加"
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && newTaskTitle.trim()) {
-                      addTask(newTaskTitle);
-                      setNewTaskTitle('');
-                    }
-                  }}
-                />
-              </div>
+              <NewTaskInput
+                value={newTaskTitle}
+                onChange={setNewTaskTitle}
+                onSubmit={(v) => {
+                  addTask(v);
+                  setNewTaskTitle('');
+                }}
+              />
             </div>
           </aside>
-        </>
+        </BacklogContext.Provider>
       )}
 
       {showEndOfDay && <EndOfDayModal />}
